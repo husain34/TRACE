@@ -1,50 +1,12 @@
-"""
-PromptSynthesizer — TRACE's Multi-Path RAG Prompt Builder
-==========================================================
-Assembles the enriched system prompt that is injected before every LLM
-call, weaving together:
-
-  1. **Surgical Memory Context** — Cosine-searched topic summaries from the
-     B+Tree. All nodes above the base similarity threshold are collected,
-     ancestors are deduplicated, then the top-3 highest-scoring paths are
-     surfaced for multi-path cross-branch retrieval.
-  2. **Cross-Thread Conversation Recall** — Semantically similar past
-     messages retrieved from the conversation vector table.
-  3. **Verbatim Recent Log** — The last N raw messages for immediate context.
-
-Usage
------
-    from trace_memory import CTree, VectorDatabase, PromptSynthesizer
-
-    tree  = CTree(api_key="sk-...", model="gpt-4o-mini")
-    vdb   = VectorDatabase("session.db")
-    synth = PromptSynthesizer(tree, vdb)
-
-    system_prompt = synth.synthesize_prompt(
-        user_query      = "How do neutron stars form?",
-        query_vector    = embed("How do neutron stars form?"),
-        active_node     = tree.current_node,
-        recent_messages = tree.conversation[-6:],
-    )
-    # Pass system_prompt as the system message to your LLM.
-"""
-
 import time
 from datetime import datetime
 
-from .ctree import CTree, TopicNode, MessageNode
-from .vector_db import VectorDatabase, ConversationVector
+from .ctree import CTree, TopicNode
+from .vector_db import VectorDatabase
 
 
 class PromptSynthesizer:
-    """
-    Builds an enriched, RAG-grounded system prompt for every LLM turn.
-
-    Parameters
-    ----------
-    ctree     : A live ``CTree`` instance.
-    vector_db : The ``VectorDatabase`` associated with the session.
-    """
+    """Builds an enriched, RAG-grounded system prompt for every LLM turn."""
 
     def __init__(self, ctree: CTree, vector_db: VectorDatabase):
         self.tree = ctree
@@ -93,21 +55,9 @@ class PromptSynthesizer:
         return result
 
     def _get_surgical_context(self, query_vector, top_k_docs: int = 3) -> str:
-        """
-        Multi-path surgical retrieval (the heart of TRACE):
-
-        1. Cosine-search the VDB for ALL topic summaries above the base threshold.
-        2. Walk full ancestry for every qualifying node.
-        3. Deduplicate shared ancestor nodes across all paths.
-        4. Rank deduplicated paths by similarity and take the top-3.
-        5. Format a compact merged multi-path context block.
-
-        Falls back to full-tree narrative if no hits qualify.
-        """
         if not query_vector or self.vdb is None:
             return self._get_active_narrative_context(self.tree.current_node)
         try:
-            # Fetch all nodes above the base threshold (large top_k to capture everything)
             hits = self.vdb.search_topic_summaries(query_vector, top_k=50, min_similarity=0.30)
         except Exception:
             return self._get_active_narrative_context(self.tree.current_node)
@@ -163,40 +113,7 @@ class PromptSynthesizer:
         top_k_history:          int   = 5,
         min_history_similarity: float = 0.25,
     ) -> str:
-        """
-        Assemble the full enriched system prompt for the next LLM turn.
-
-        Parameters
-        ----------
-        user_query             : The raw text of the user's current message.
-        query_vector           : Embedding of *user_query*.
-        active_node            : ``tree.current_node``.
-        recent_messages        : Tail of ``tree.conversation`` (e.g. last 6 msgs).
-        top_k_docs             : Max number of topic-branch paths to surface in surgical context.
-        top_k_history          : Max past conversation messages to recall.
-        min_history_similarity : Minimum cosine score for conversation recall.
-
-        Returns
-        -------
-        str — A ready-to-use system prompt string.  Pass this as the
-              ``system`` role message to your LLM.
-
-        Example
-        -------
-            prompt = synth.synthesize_prompt(
-                user_query      = "Is the cake safe for Sarah?",
-                query_vector    = embed("Is the cake safe for Sarah?"),
-                active_node     = tree.current_node,
-                recent_messages = tree.conversation[-6:],
-            )
-            response = openai_client.chat.completions.create(
-                model    = "gpt-4o",
-                messages = [
-                    {"role": "system", "content": prompt},
-                    {"role": "user",   "content": "Is the cake safe for Sarah?"},
-                ],
-            )
-        """
+        """Assemble the full enriched system prompt for the next LLM turn."""
         # 1. Surgical multi-path memory context
         narrative_block  = self._get_surgical_context(query_vector, top_k_docs)
 

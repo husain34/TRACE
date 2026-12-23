@@ -1,7 +1,5 @@
 import sqlite3
 import struct
-import json
-import time
 import numpy as np
 
 
@@ -178,10 +176,15 @@ class VectorDatabase:
             })
         return results
 
-    def delete_topic_summary(self, node_id):
-        """Remove a topic summary row by node_id (used by reorganizer on merge)."""
+    def delete_conversation_messages(self, message_index, count=2):
+        """Remove conversation-vector rows for a pruned exchange."""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-        cursor.execute('DELETE FROM topic_summaries WHERE node_id = ?', (node_id,))
+        placeholders = ",".join("?" * count)
+        indices = list(range(message_index, message_index + count))
+        cursor.execute(
+            f'DELETE FROM conversation_vectors WHERE message_index IN ({placeholders})',
+            indices,
+        )
         conn.commit()
         conn.close()

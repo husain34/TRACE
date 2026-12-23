@@ -10,7 +10,6 @@ from datetime import datetime
 import base64
 import threading
 import requests
-from typing import List, Dict, Any, Optional
 import openai
 from trace_memory import CTree, TopicNode, MessageNode
 from trace_memory._llm_utils import ChatGPT_API, extract_json
@@ -147,10 +146,12 @@ def get_embedding(text, model=EMBEDDING_MODEL):
         response = client.embeddings.create(input=[cleaned], model=model)
         return response.data[0].embedding
     except Exception as e:
-        try:
-            return _get_fallback_embedding(cleaned)
-        except Exception as fallback_e:
-            raise RuntimeError(f'Failed to generate embedding via API ({e}) and fallback also failed: {fallback_e}') from fallback_e
+        if os.getenv("USE_DEFAULT_EMBEDDER", "").lower() == "true":
+            try:
+                return _get_fallback_embedding(cleaned)
+            except Exception as fallback_e:
+                raise RuntimeError(f'Failed to generate embedding via API ({e}) and fallback also failed: {fallback_e}') from fallback_e
+        raise RuntimeError(f'Failed to generate embedding via API ({e}). Set USE_DEFAULT_EMBEDDER=true to use local fallback.') from e
 
 def _get_loaded_model_ids():
     try:

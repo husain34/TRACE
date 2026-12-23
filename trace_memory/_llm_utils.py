@@ -1,13 +1,3 @@
-"""
-Internal LLM helper utilities for TRACE.
-
-Users should never import from this module directly.
-Configure the LLM endpoint via environment variables:
-
-    OPENAI_BASE_URL  — defaults to http://127.0.0.1:1234/v1  (LM Studio)
-    OPENAI_API_KEY   — defaults to "lm-studio"
-"""
-
 import openai
 import time
 import os
@@ -21,27 +11,9 @@ def ChatGPT_API(
     prompt: str,
     api_key: str = None,
     base_url: str = None,
-    chat_history: list = None,
     temperature: float = 0,
     max_tokens: int = None,
 ) -> str:
-    """
-    Send a prompt to any OpenAI-compatible chat endpoint and return the
-    response text.  Retries up to 10 times on transient errors.
-
-    Parameters
-    ----------
-    model        : Model ID string (e.g. "gpt-4o-mini", "meta-llama-3.1-8b").
-    prompt       : The user message to send.
-    api_key      : API key; falls back to OPENAI_API_KEY env var.
-    chat_history : Optional list of prior messages (dicts with role/content).
-    temperature  : Sampling temperature (0 = deterministic).
-    max_tokens   : Hard cap on response tokens; None = model default.
-
-    Returns
-    -------
-    str  — Response text, or "Error" after all retries are exhausted.
-    """
     max_retries = 10
     base_url_to_use = base_url or os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:1234/v1")
     api_key_to_use = api_key or os.getenv("OPENAI_API_KEY") or "lm-studio"
@@ -50,11 +22,7 @@ def ChatGPT_API(
 
     for i in range(max_retries):
         try:
-            if chat_history is not None:
-                messages = list(chat_history)
-                messages.append({"role": "user", "content": prompt})
-            else:
-                messages = [{"role": "user", "content": prompt}]
+            messages = [{"role": "user", "content": prompt}]
 
             api_kwargs = {"model": model, "messages": messages, "temperature": temperature}
             if max_tokens is not None:
@@ -67,13 +35,12 @@ def ChatGPT_API(
             if i < max_retries - 1:
                 time.sleep(1)
             else:
-                return "Error"
+                raise RuntimeError("LLM API failed after all retries")
 
 
 # ── JSON Extraction ────────────────────────────────────────────────────────────
 
 def _normalize_for_json(text: str) -> str:
-    """Normalise common LLM JSON formatting quirks before parsing."""
     text = text.replace(": N/A", ": null")
     text = text.replace(": True",  ": true").replace(": False", ": false").replace(": None", ": null")
     text = text.replace(",}", "}").replace(",]", "]")
@@ -87,18 +54,6 @@ def _try_parse(text: str):
 
 
 def extract_json(content: str):
-    """
-    Robustly extract a JSON object or array from an LLM response string.
-
-    Tries, in order:
-      1. Content inside ```json … ``` fences.
-      2. Content inside generic ``` … ``` fences.
-      3. First { … } block.
-      4. First [ … ] block.
-      5. The raw string as-is.
-
-    Returns the parsed Python object, or {} if nothing parses.
-    """
     if content is None:
         return {}
 

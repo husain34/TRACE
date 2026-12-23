@@ -1,57 +1,9 @@
-"""
-CTree — Hierarchical B+Tree Conversation Memory
-================================================
-The core data structure of TRACE.  Organises every LLM conversation
-exchange into a tree of named topic branches, with:
-
-  • Automatic LLM-driven topic detection and branch assignment.
-  • Lazy summary generation for frozen (inactive) branches.
-  • Vector-DB integration for surgical multi-path retrieval.
-  • A four-rule-guarded self-healing reorganization pass.
-  • Soft archival of trivial leaf messages.
-  • Full JSON serialisation / deserialisation.
-
-Typical usage
--------------
-    from trace_memory import CTree, VectorDatabase, PromptSynthesizer
-
-    # 1. Boot the engine
-    tree = CTree(api_key="sk-...", model="gpt-4o-mini")
-    vdb  = VectorDatabase("my_session.db")
-    tree.vdb = vdb
-
-    # 2. Wire up the embed function (any callable: text -> List[float])
-    tree.embed_fn = my_embed_function
-
-    # 3. Add exchanges after getting a response from your LLM
-    tree.add([
-        {"role": "user",      "content": "Tell me about black holes."},
-        {"role": "assistant", "content": "Black holes are regions ..."},
-    ])
-
-    # 4. Build the enriched system prompt for the next turn
-    synth  = PromptSynthesizer(tree, vdb)
-    prompt = synth.synthesize_prompt(
-        user_query     = "How do Hawking radiation work?",
-        query_vector   = my_embed_function("How do Hawking radiation work?"),
-        active_node    = tree.current_node,
-        recent_messages= tree.conversation[-6:],
-    )
-
-    # 5. Persist
-    tree.save("my_session.json", save_conversation=True)
-
-    # 6. Reload later
-    tree = CTree.load("my_session.json", api_key="sk-...")
-"""
-
 import json
 import uuid
 import time
 import os
 
-from typing import List, Dict, Optional, Tuple, Any, Callable
-from dataclasses import dataclass, field
+from typing import List, Optional, Callable
 
 from ._llm_utils import ChatGPT_API, extract_json
 from .vector_db import cosine_similarity
@@ -60,11 +12,16 @@ from .vector_db import cosine_similarity
 
 _fallback_embedder = None
 def _default_embed_fn(text: str) -> List[float]:
+    if os.getenv("USE_DEFAULT_EMBEDDER", "").lower() != "true":
+        raise RuntimeError(
+            "No embedding function provided. Pass embed_fn to CTree(), or set "
+            "USE_DEFAULT_EMBEDDER=true to use the local BAAI/bge-base-en-v1.5 fallback."
+        )
     global _fallback_embedder
     try:
         from sentence_transformers import SentenceTransformer
     except ImportError:
-        raise RuntimeError("Embedding function not provided, and 'sentence-transformers' is not installed for fallback. Please install it (e.g., pip install sentence-transformers).")
+        raise RuntimeError("USE_DEFAULT_EMBEDDER=true but 'sentence-transformers' is not installed.")
     
     if _fallback_embedder is None:
         import sys
@@ -88,16 +45,7 @@ def _safe_int(value, fallback):
 # ── Node base ─────────────────────────────────────────────────────────────────
 
 class Node:
-    """
-    Abstract base for all tree nodes.
-
-    Attributes
-    ----------
-    children       : Direct child nodes.
-    parent         : Parent node (None for root).
-    sub_node_count : Live count of direct children (dynamic property).
-    created_at     : Unix timestamp of node birth (set once, never changed).
-    """
+    """Base class for tree nodes."""
 
     def __init__(self, children=None, parent=None):
         self.children: List["Node"] = children or []
@@ -106,7 +54,6 @@ class Node:
 
     @property
     def sub_node_count(self) -> int:
-        """Dynamically computed — always reflects the real number of direct children."""
         return len(self.children)
 
     def is_leaf(self) -> bool:
@@ -119,17 +66,7 @@ class Node:
 # ── MessageNode ───────────────────────────────────────────────────────────────
 
 class MessageNode(Node):
-    """
-    A leaf node holding one user/assistant exchange (optionally a system
-    message that preceded it).
-
-    Attributes
-    ----------
-    user_message      : {"role": "user",      "content": "..."}
-    assistant_message : {"role": "assistant", "content": "..."}
-    system_message    : {"role": "system",    "content": "..."}  or None
-    message_index     : Index of the user message inside ``CTree.conversation``.
-    """
+    """Leaf node holding one user/assistant exchange."""
 
     def __init__(
         self,
@@ -166,17 +103,7 @@ class MessageNode(Node):
 # ── TopicNode ─────────────────────────────────────────────────────────────────
 
 class TopicNode(Node):
-    """
-    An internal branch node representing a coherent conversation topic.
-
-    Attributes
-    ----------
-    topic_name  : Short human-readable label (e.g. "Hawking Radiation").
-    summary     : LLM-generated 1–2 sentence summary (filled lazily on freeze).
-    start_index : First index in ``CTree.conversation`` that belongs to this topic.
-    end_index   : Exclusive last index.
-    node_id     : Stable UUID — generated once, persisted across save/load cycles.
-    """
+    """Internal branch node representing a conversation topic."""
 
     def __init__(
         self,
@@ -228,46 +155,17 @@ class TopicNode(Node):
 # ── CTree ─────────────────────────────────────────────────────────────────────
 
 class CTree:
-    """
-    The TRACE hierarchical conversation memory tree.
-
-    Parameters
-    ----------
-    max_children   : Max child nodes before a node is split (default 5).
-    api_key        : LLM API key.  Falls back to OPENAI_API_KEY env var.
-    model          : LLM model ID used for topic detection, summarisation, etc.
-    auto_save_path : If set, the tree auto-saves to this path after every
-                     ``add()`` call.
-
-    Injectable dependencies
-    -----------------------
-    tree.vdb       : A ``VectorDatabase`` instance for embedding-backed recall.
-    tree.embed_fn : Callable[str, List[float]] — your embedding function.
-
-    Example
-    -------
-        import openai
-
-        client = openai.OpenAI(api_key="sk-...", base_url="http://...")
-
-        def embed(text):
-            r = client.embeddings.create(input=[text], model="nomic-embed-text")
-            return r.data[0].embedding
-
-        tree = CTree(api_key="sk-...", model="gpt-4o-mini")
-        tree.embed_fn = embed
-    """
+    """Hierarchical conversation memory tree."""
 
     def __init__(
         self,
-        max_children: int = 5,
         api_key:      str = None,
         base_url:     str = None,
         model:        str = "gpt-4o-mini",
         auto_save_path: str = None,
         embed_fn:     Optional[Callable[[str], List[float]]] = None,
     ):
-        self.max_children   = max_children
+        """Create a CTree. Pass embed_fn or set USE_DEFAULT_EMBEDDER=true."""
         self.model          = model
         self.conversation:  List[dict]      = []
         self.auto_save_path: Optional[str]  = auto_save_path
@@ -300,20 +198,7 @@ class CTree:
         include_self: bool = True,
         exclude_root: bool = False,
     ) -> List[TopicNode]:
-        """
-        Return the ordered list of ancestor ``TopicNode`` objects from root
-        down to *node*.
-
-        Parameters
-        ----------
-        node         : Starting node.
-        include_self : If True, include *node* itself in the result.
-        exclude_root : If True, omit the virtual ROOT node.
-
-        Returns
-        -------
-        List[TopicNode] in root-to-leaf order.
-        """
+        """Return ordered ancestor list from root down to node."""
         ancestors = []
         current = node if include_self else node.parent
         while current is not None:
@@ -324,10 +209,7 @@ class CTree:
         return ancestors
 
     def _is_frozen_node(self, node) -> bool:
-        """
-        A node is *frozen* when neither it nor any of its ancestors is the
-        currently active node.  Frozen nodes are safe to summarise and merge.
-        """
+        """True if node is not on the active path."""
         if node is self.current_node:
             return False
         ancestors = self.get_ancestors(self.current_node, include_self=False)
@@ -336,10 +218,7 @@ class CTree:
     # ── Summarisation & VDB upsert ────────────────────────────────────────────
 
     def _generate_summaries_for_frozen_nodes(self, node=None):
-        """
-        Walk the tree and LLM-summarise every frozen TopicNode that has no
-        summary yet.  Also embeds each new summary into the VDB.
-        """
+        """LLM-summarise frozen branches and upsert to VDB."""
         if node is None:
             node = self.root
         if isinstance(node, TopicNode):
@@ -354,7 +233,7 @@ class CTree:
                 self._generate_summaries_for_frozen_nodes(child)
 
     def _upsert_node_to_vdb(self, node, depth=None):
-        """Embed a TopicNode summary and upsert it into the VDB topic table."""
+        """Embed node summary and upsert into VDB topic table."""
         if self.vdb is None or self.embed_fn is None:
             return
         if not node.summary or not node.node_id:
@@ -375,12 +254,7 @@ class CTree:
             print(f"[TRACE] \u26a0 VDB upsert failed for node '{node.topic_name}': {e}", file=sys.stderr)
 
     def _upsert_active_node_to_vdb(self):
-        """
-        Upsert the currently active (live) TopicNode into the VDB so that
-        surgical retrieval can surface it even before the node is frozen and
-        formally summarised.  Uses the topic_name as a lightweight proxy when
-        no LLM summary exists yet.
-        """
+        """Upsert the active node into VDB."""
         node = self.current_node
         if node is None or node is self.root:
             return
@@ -409,34 +283,7 @@ class CTree:
     # ── Public: add exchange ──────────────────────────────────────────────────
 
     def add(self, messages: List[dict]):
-        """
-        Ingest one completed user/assistant exchange (and optional system
-        message) into the tree.
-
-        Parameters
-        ----------
-        messages : A list of dicts, each with ``"role"`` and ``"content"``.
-                   Must include at least one ``"user"`` and one
-                   ``"assistant"`` message.
-
-        Raises
-        ------
-        ValueError : If the exchange is missing a user or assistant message.
-
-        Example
-        -------
-            tree.add([
-                {"role": "user",      "content": "What is a neutron star?"},
-                {"role": "assistant", "content": "A neutron star is ..."},
-            ])
-
-            # With a system message (e.g. tool-call context)
-            tree.add([
-                {"role": "system",    "content": "Search result: ..."},
-                {"role": "user",      "content": "Summarise that."},
-                {"role": "assistant", "content": "Here is a summary: ..."},
-            ])
-        """
+        """Ingest one user/assistant exchange into the tree."""
         system_msg = assistant_msg = user_msg = None
         for m in messages:
             role = m.get("role")
@@ -504,6 +351,7 @@ class CTree:
     # ── Internal: topic routing ───────────────────────────────────────────────
 
     def _initialize_first_topic_with_message(self, msg_dict):
+        """Create the first topic from the first exchange."""
         topic_name = self._llm_generate_topic_from_message(
             msg_dict["user"], msg_dict["assistant"], system_msg=msg_dict["system"]
         )
@@ -525,8 +373,13 @@ class CTree:
         self.root.children.append(first_topic)
         self.root.end_index = msg_count
         self.current_node   = first_topic
+        # The first topic lives on the active path, so _generate_summaries
+        # will never freeze-summarise it.  Give it a summary now so it is
+        # searchable by topic.
+        self._summarize_and_index(first_topic)
 
     def _add_message(self, msg_dict):
+        """Append message to the assigned topic."""
         target_topic = self._assign_topic_for_message(
             msg_dict["user"], msg_dict["assistant"], msg_dict["system"]
         )
@@ -542,6 +395,7 @@ class CTree:
         self.current_node      = target_topic
 
     def _assign_topic_for_message(self, user_msg, assistant_msg, system_msg=None):
+        """Classify exchange and pick a parent topic."""
         candidate_nodes = self.get_ancestors(
             self.current_node, include_self=True, exclude_root=False
         )
@@ -558,17 +412,19 @@ class CTree:
                 user_msg, assistant_msg, candidate_nodes[-1], topic_name, system_msg
             )
         parent_index = classification.get("new_topic_parent_index", len(candidate_nodes) - 1)
+        if not isinstance(parent_index, int):
+            # "N/A", None, or any non-int value means "no parent preference" → root.
+            parent_index = 0
+        parent_index = max(0, min(parent_index, len(candidate_nodes) - 1))
         parent_node  = candidate_nodes[parent_index]
         return self._create_new_topic_for_message(
             user_msg, assistant_msg, parent_node, topic_name, system_msg
         )
 
-    def _has_topic_children(self, node) -> bool:
-        return any(isinstance(child, TopicNode) for child in node.children)
-
     def _create_new_topic_for_message(
         self, user_msg, assistant_msg, parent, topic_name="", system_msg=None
     ):
+        """Create a new topic node under parent."""
         if not topic_name or not topic_name.strip():
             topic_name = self._llm_generate_topic_from_message(
                 user_msg, assistant_msg, parent=parent, system_msg=system_msg
@@ -581,13 +437,33 @@ class CTree:
             parent      = parent,
         )
         parent.children.append(new_topic)
+        # Summarise the parent so an active-path topic is searchable even
+        # before it is frozen (only frozen nodes get lazy summaries).
+        if parent is not self.root:
+            self._summarize_and_index(parent)
         return new_topic
+
+    def _summarize_and_index(self, node):
+        """Summarise node if missing and upsert its vector."""
+        if self.vdb is None or self.embed_fn is None:
+            return
+        if node.summary and node.summary.strip():
+            return
+        messages = self.conversation[node.start_index : node.end_index]
+        if not messages:
+            return
+        try:
+            node.summary = self._llm_summarize(messages, node.topic_name)
+            self._upsert_node_to_vdb(node)
+        except Exception:
+            pass
 
     # ── LLM helpers ───────────────────────────────────────────────────────────
 
     def _llm_generate_topic_from_message(
         self, user_msg, assistant_msg, parent=None, system_msg=None
     ) -> str:
+        """Ask LLM for a topic name, with fallback."""
         user_content      = user_msg.get("content", "")
         assistant_content = assistant_msg.get("content", "")
         context           = f"\nParent topic: {parent.topic_name}" if (parent and parent.topic_name != "ROOT") else ""
@@ -605,6 +481,7 @@ class CTree:
             return f"Topic at message {len(self.conversation) // 2}"
 
     def _llm_summarize(self, messages: List[dict], topic_name: str) -> str:
+        """Ask LLM for a 1-2 sentence summary, with fallback."""
         content = "\n\n".join(
             [f"{m.get('role','unknown')}: {m.get('content','')}" for m in messages[:5]]
         )
@@ -621,6 +498,7 @@ class CTree:
     def _llm_classify_message_exchange(
         self, user_msg, assistant_msg, candidate_nodes, system_msg=None
     ) -> dict:
+        """Classify exchange as same topic or new topic."""
         user_content      = user_msg.get("content", "")
         assistant_content = assistant_msg.get("content", "")
         current_node      = candidate_nodes[-1]
@@ -677,200 +555,14 @@ class CTree:
                 "new_topic_parent_index": len(candidate_nodes) - 1,
             }
 
-    def _llm_split_subtopics(self, messages: List[dict], node) -> list:
-        message_summary = [
-            f"[{i}] {m.get('role','unknown')}: {m.get('content','')[:200]}"
-            for i, m in enumerate(messages)
-        ]
-        messages_text = "\n".join(message_summary)
-        prompt = (
-            f'Analyze the following conversation segment about "{node.topic_name}" '
-            f"and identify distinct subtopics.\nGroup consecutive messages into 2 coherent subtopics.\n\n"
-            f"Messages (indices 0–{len(messages) - 1}):\n{messages_text}\n\n"
-            f"Respond in JSON format with an array of subtopics:\n"
-            f'{{"subtopics": [{{"topic_name": "...", "summary": "...", '
-            f'"start_offset": <int>, "end_offset": <int>}}, ...]}}\n\n'
-            f"Ensure: subtopics cover all messages; no gaps/overlaps; each subtopic ≥ 2 messages.\n"
-            f"Output ONLY the JSON, no other text."
-        )
-        try:
-            response = ChatGPT_API(self.model, prompt, api_key=self.api_key, base_url=self.base_url, temperature=0.3, max_tokens=500)
-            result   = extract_json(response)
-            if isinstance(result, list):
-                return result
-            if "subtopics" in result:
-                return result["subtopics"]
-        except Exception as e:
-            print(f"LLM error in splitting: {e}")
-        mid = len(messages) // 2
-        return [
-            {"topic_name": f"{node.topic_name} – Part 1", "summary": "First part", "start_offset": 0,   "end_offset": mid},
-            {"topic_name": f"{node.topic_name} – Part 2", "summary": "Second part", "start_offset": mid, "end_offset": len(messages)},
-        ]
-
-    def _llm_find_split_point(self, topic_children, parent_node) -> int:
-        children_text = "\n".join(
-            [f"[{i}] {c.topic_name} – {c.summary[:100]}" for i, c in enumerate(topic_children)]
-        )
-        prompt = (
-            f'You are analyzing topic "{parent_node.topic_name}" with {len(topic_children)} subtopics.\n'
-            f"Find the BEST SPLIT POINT (natural topic shift).\n\nSubtopics:\n{children_text}\n\n"
-            f'Respond with ONLY: {{"reasoning": "...", "split_index": <int 1–{len(topic_children)-1}>}}'
-        )
-        try:
-            response    = ChatGPT_API(self.model, prompt, api_key=self.api_key, base_url=self.base_url, temperature=0.2, max_tokens=200)
-            result      = extract_json(response)
-            split_index = _safe_int(result.get("split_index"), len(topic_children) // 2)
-            return max(1, min(split_index, len(topic_children) - 1))
-        except Exception:
-            return len(topic_children) // 2
-
-    def _llm_generate_topic_from_children(self, topic_children, parent_node) -> str:
-        names  = [c.topic_name for c in topic_children[:5]]
-        text   = ", ".join(names) + (f", and {len(topic_children) - 5} more" if len(topic_children) > 5 else "")
-        prompt = (
-            f"Generate a concise topic name (2-6 words) that captures the common "
-            f"theme of these subtopics:\n\nParent topic: {parent_node.topic_name}\n"
-            f"Subtopics: {text}\n\nRespond with ONLY the topic name."
-        )
-        try:
-            name = ChatGPT_API(self.model, prompt, api_key=self.api_key, base_url=self.base_url, temperature=0.3, max_tokens=50).strip()
-            return name.strip("\"'")
-        except Exception:
-            return f"{parent_node.topic_name} – Part"
-
-    def _llm_group_topics_into_subtopics(self, topic_children, parent_node) -> list:
-        num_topics = len(topic_children)
-        num_groups = max(2, (num_topics + self.max_children - 1) // self.max_children)
-        topics_text = "\n".join(
-            [f"[{i}] {c.topic_name} – {c.summary[:100]}" for i, c in enumerate(topic_children)]
-        )
-        prompt = (
-            f"Analyze these {num_topics} topics and group them into {num_groups} logical categories "
-            f"by theme, respecting chronological flow.\n\nTopics:\n{topics_text}\n\n"
-            f'Respond with ONLY: {{"groups": [{{"topic_name": "...", "summary": "...", '
-            f'"topic_indices": [...]}}]}}'
-        )
-        try:
-            response = ChatGPT_API(self.model, prompt, api_key=self.api_key, base_url=self.base_url, temperature=0.3, max_tokens=800)
-            result   = extract_json(response)
-            if isinstance(result, dict) and "groups" in result:
-                groups = result["groups"]
-            elif isinstance(result, list):
-                groups = result
-            else:
-                return self._create_fallback_groups(topic_children, num_groups)
-            all_indices = set()
-            for g in groups:
-                all_indices.update(g.get("topic_indices", []))
-            if len(all_indices) != num_topics:
-                return self._create_fallback_groups(topic_children, num_groups)
-            return groups
-        except Exception:
-            return self._create_fallback_groups(topic_children, num_groups)
-
-    def _create_fallback_groups(self, topic_children, num_groups) -> list:
-        groups, tpg = [], len(topic_children) // num_groups
-        for i in range(num_groups):
-            s = i * tpg
-            e = s + tpg if i < num_groups - 1 else len(topic_children)
-            idx = list(range(s, e))
-            gt  = [topic_children[j] for j in idx]
-            groups.append({
-                "topic_name": f"Topic Group {i + 1}",
-                "summary":    f"Group from {gt[0].topic_name} to {gt[-1].topic_name}",
-                "topic_indices": idx,
-            })
-        return groups
-
-    # ── Node expansion / splitting ────────────────────────────────────────────
-
-    def _split_node(self, node):
-        if node is self.root:
-            self._expand_root_into_subtopics(node)
-            return
-        parent        = node.parent
-        if parent is None:
-            return
-        topic_children = [c for c in node.children if isinstance(c, TopicNode)]
-        if len(topic_children) < 2:
-            return
-        split_point   = self._llm_find_split_point(topic_children, node)
-        first_half    = topic_children[:split_point]
-        second_half   = topic_children[split_point:]
-        first_start   = first_half[0].start_index
-        first_end     = first_half[-1].end_index
-        second_start  = second_half[0].start_index
-        second_end    = second_half[-1].end_index
-        first_name    = self._llm_generate_topic_from_children(first_half,  node)
-        second_name   = self._llm_generate_topic_from_children(second_half, node)
-        first_node    = TopicNode(topic_name=first_name,  start_index=first_start,  end_index=first_end,  parent=parent)
-        second_node   = TopicNode(topic_name=second_name, start_index=second_start, end_index=second_end, parent=parent)
-        for t in first_half:
-            t.parent = first_node;  first_node.children.append(t)
-        for t in second_half:
-            t.parent = second_node; second_node.children.append(t)
-        parent.children.remove(node)
-        parent.children.extend([first_node, second_node])
-        if self.current_node is node:
-            self.current_node = second_node
-
-    def _expand_root_into_subtopics(self, root_node):
-        topic_children = [c for c in root_node.children if isinstance(c, TopicNode)]
-        if len(topic_children) < 2:
-            return
-        groups = self._llm_group_topics_into_subtopics(topic_children, root_node)
-        root_node.children.clear()
-        last_subtopic_node = None
-        for group in groups:
-            indices = group["topic_indices"]
-            group_topics = [topic_children[i] for i in indices if i < len(topic_children)]
-            if not group_topics:
-                continue
-            g_start = min(t.start_index for t in group_topics)
-            g_end   = max(t.end_index   for t in group_topics)
-            sn = TopicNode(
-                topic_name  = group["topic_name"],
-                summary     = group.get("summary", ""),
-                start_index = g_start,
-                end_index   = g_end,
-                parent      = root_node,
-            )
-            for t in group_topics:
-                t.parent = sn
-                sn.children.append(t)
-            root_node.children.append(sn)
-            last_subtopic_node = sn
-        if last_subtopic_node:
-            def _in_subtree(n, target):
-                if n is target: return True
-                return any(_in_subtree(c, target) for c in n.children)
-            current_found = any(
-                isinstance(child, TopicNode) and _in_subtree(child, self.current_node)
-                for child in root_node.children
-            )
-            if not current_found:
-                self.current_node = last_subtopic_node
-
     # ── Public utilities ──────────────────────────────────────────────────────
 
     def generate_summaries(self):
-        """
-        Manually trigger lazy summarisation of all frozen branches.
-        Called automatically during ``save()``.
-        """
+        """Manually trigger lazy summarisation of frozen branches."""
         self._generate_summaries_for_frozen_nodes()
 
     def print_tree(self, node=None, indent: int = 0, show_messages: bool = False):
-        """
-        Pretty-print the conversation tree to stdout.
-
-        Parameters
-        ----------
-        node          : Start node (defaults to root).
-        indent        : Current indentation level (used internally).
-        show_messages : If True, also render MessageNode contents.
-        """
+        """Pretty-print the tree to stdout."""
         if node is None:
             node = self.root
         prefix = "  " * indent
@@ -897,26 +589,14 @@ class CTree:
     # ── Serialisation ─────────────────────────────────────────────────────────
 
     def to_dict(self) -> dict:
+        """Serialise tree to dict."""
         return {
-            "max_children":   self.max_children,
             "total_messages": len(self.conversation),
             "tree":           self.root.to_dict(),
         }
 
     def save(self, filepath: str, save_conversation: bool = False):
-        """
-        Persist the tree to a JSON file.
-
-        Parameters
-        ----------
-        filepath          : Output path (e.g. "sessions/chat_001.json").
-        save_conversation : If True, embed the raw ``conversation`` list in
-                            the file so it can be fully restored.
-
-        Example
-        -------
-            tree.save("my_session.json", save_conversation=True)
-        """
+        """Persist tree to JSON."""
         self._generate_summaries_for_frozen_nodes()
         data = self.to_dict()
         if save_conversation:
@@ -928,28 +608,10 @@ class CTree:
 
     @classmethod
     def load(cls, filepath: str, api_key: str = None, base_url: str = None, model: str = None, embed_fn: Optional[Callable[[str], List[float]]] = None) -> "CTree":
-        """
-        Reconstruct a ``CTree`` from a previously saved JSON file.
-
-        Parameters
-        ----------
-        filepath : Path to the JSON file produced by ``save()``.
-        api_key  : LLM API key.
-        model    : Override model ID (defaults to "gpt-4o-mini").
-
-        Returns
-        -------
-        CTree  — fully hydrated tree with ``conversation``, all nodes, and
-                 any archived messages restored.
-
-        Example
-        -------
-            tree = CTree.load("my_session.json", api_key="sk-...")
-        """
+        """Restore a CTree from a JSON file."""
         with open(filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
         tree = cls(
-            max_children = data.get("max_children", 5),
             api_key      = api_key,
             base_url     = base_url,
             model        = model or "gpt-4o-mini",
@@ -966,6 +628,7 @@ class CTree:
         return tree
 
     def _reconstruct_node(self, node_data: dict, parent):
+        """Rebuild a node from saved dict."""
         node_type = node_data.get("type", "topic")
         if node_type == "message":
             msg_idx    = node_data.get("message_index", 0)
@@ -1007,6 +670,7 @@ class CTree:
         return node
 
     def _find_current_node(self, node):
+        """Find the active topic node from root."""
         if isinstance(node, MessageNode):
             return node.parent if isinstance(node.parent, TopicNode) else self.root
         if not isinstance(node, TopicNode):
@@ -1022,7 +686,7 @@ class CTree:
     # ── Self-healing reorganizer ──────────────────────────────────────────────
 
     def _build_flat_topic_list(self) -> list:
-        """Post-order traversal: returns every non-root TopicNode."""
+        """Return all non-root TopicNodes in post-order."""
         result = []
         def _post(node):
             for c in node.children:
@@ -1033,7 +697,7 @@ class CTree:
         return result
 
     def _llm_check_relatedness(self, node_a, node_b) -> dict:
-        """Ask the LLM whether two frozen branches are related enough to merge."""
+        """Ask LLM if two nodes are related enough to merge."""
         hint = "a_into_b means B is older" if node_a.created_at <= node_b.created_at else "b_into_a means A is older"
         prompt = (
             f'Topic A: "{node_a.topic_name}" — {(node_a.summary or "(no summary)")[:200]}\n'
@@ -1056,10 +720,7 @@ class CTree:
             return {"related": False, "reason": "LLM error", "merge_direction": "N/A"}
 
     def _merge_node_into(self, source: "TopicNode", target: "TopicNode"):
-        """
-        Move *source* to become a child of *target*.
-        No MessageNodes are deleted.  VDB entry is cleared for re-indexing.
-        """
+        """Move source under target and re-index its vector."""
         old_parent = source.parent
         if old_parent is None or old_parent is target:
             return
@@ -1069,13 +730,16 @@ class CTree:
             return
         source.parent = target
         target.children.append(source)
+        # Re-index the moved node under its new parent so topic search can
+        # still find it (its summary already exists).
         if self.vdb is not None:
             try:
-                self.vdb.delete_topic_summary(source.node_id)
+                self._upsert_node_to_vdb(source)
             except Exception:
                 pass
 
     def _is_ancestor_of(self, potential_ancestor, node) -> bool:
+        """True if potential_ancestor is an ancestor of node."""
         current = node.parent
         while current is not None:
             if current is potential_ancestor:
@@ -1088,55 +752,9 @@ class CTree:
         embed_fn=None,
         similarity_threshold: float = 0.55,
         prune_trivial_leaves: bool  = False,
+        max_words_per_message: int  = 20,
     ) -> dict:
-        """
-        Run one conservative self-healing reorganization pass over the tree.
-
-        This is the core of TRACE's "Axiomatic Reorganization" feature.
-        It evaluates all *frozen* (inactive) branches for semantic similarity
-        and, when four strict axioms are satisfied, merges related branches
-        under a common parent — mimicking how the human brain consolidates
-        memories during sleep.
-
-        The four axioms
-        ---------------
-        1. **Chronological Guard**: The older node absorbs the newer one —
-           never the reverse.
-        2. **Frozen State**: Only nodes outside the currently active ancestry
-           path may be merged.  The live conversation thread is never touched.
-        3. **Sim Threshold**: Cosine similarity between branch embeddings must
-           exceed *similarity_threshold* (default 0.55).
-        4. **LLM Veto**: The LLM independently confirms the merge makes
-           semantic sense.  If it disagrees, the merge is aborted.
-
-        Parameters
-        ----------
-        embed_fn             : Optional embedding function to override
-                               ``tree.embed_fn``.  Must be callable:
-                               ``(text: str) -> List[float]``.
-        similarity_threshold : Minimum cosine similarity for a pair to be
-                               considered as merge candidates. (default 0.55)
-        prune_trivial_leaves : If True, MessageNodes with < 20 words in both
-                               sides are soft-archived (moved to
-                               ``tree._archived_nodes``).  Default False.
-
-        Returns
-        -------
-        dict with keys:
-            merged        (int) — number of branches merged.
-            pruned        (int) — number of trivial messages archived.
-            skipped       (int) — pairs skipped due to axiom violations.
-            duration_secs (float) — wall-clock time for the pass.
-
-        Example
-        -------
-            stats = tree.reorganize(
-                embed_fn=my_embed,
-                similarity_threshold=0.60,
-                prune_trivial_leaves=True,
-            )
-            print(f"Merged {stats['merged']} branches in {stats['duration_secs']:.1f}s")
-        """
+        """Run one conservative self-healing reorganisation pass."""
         t0      = time.time()
         merged  = pruned = skipped = 0
 
@@ -1224,9 +842,19 @@ class CTree:
                     for mc in msg_children:
                         u_words = len((mc.user_message.get("content", "") or "").split())
                         a_words = len((mc.assistant_message.get("content", "") or "").split())
-                        if u_words < 20 and a_words < 20:
+                        if u_words < max_words_per_message and a_words < max_words_per_message:
                             self._archived_nodes.append(mc)
                             node.children.remove(mc)
+                            # Drop the exchange's vectors so a pruned message
+                            # can no longer be surfaced by semantic search.
+                            if self.vdb is not None:
+                                try:
+                                    count = 3 if mc.system_message else 2
+                                    self.vdb.delete_conversation_messages(
+                                        mc.message_index, count
+                                    )
+                                except Exception:
+                                    pass
                             pruned += 1
 
         return {

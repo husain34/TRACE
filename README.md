@@ -8,7 +8,7 @@
 > TRACE organizes conversation history into a structured semantic map, allowing for efficient, multi-path retrieval of long-term context without relying on full-history prompt injection.
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](https://python.org)
-[![PyPI version](https://img.shields.io/badge/PyPI-v1.0.7-blue.svg)](https://pypi.org/project/trace-memory/)
+[![PyPI version](https://img.shields.io/badge/PyPI-v1.0.9-blue.svg)](https://pypi.org/project/trace-memory/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![OpenAI-compatible](https://img.shields.io/badge/LLM-OpenAI%20compatible-orange)](https://platform.openai.com/docs/api-reference)
 [![Benchmark](https://img.shields.io/badge/MemoryAgentBench-83.8%25-success)](benchmark_results/trace_120b_eventqa_64k_results.json)
@@ -110,9 +110,12 @@ TRACE builds on the open-source **ChatIndex** architecture (credit: Mingtian Zha
 - **Internal nodes (TopicNodes)** — LLM-generated topic labels and summaries for each branch.
 - **Root** — a virtual anchor node.
 
-Every time an exchange is added (`tree.add()`), TRACE forces the creation of a **new TopicNode** containing exactly one exchange. The LLM determines if it continues the current topic or starts a new branch. If it continues the topic, the new node is simply chained as a direct child of the previous one. This deep chronological chaining solves context truncation and ensures perfect, granular summarization for every single exchange.
+Every time an exchange is added (`tree.add()`), a `MessageNode` wrapping that exchange is attached to the active `TopicNode`. The LLM determines if the exchange continues the current topic or starts a new branch:
 
-This gives TRACE a **deep, structured map of the entire conversation history** — not a flat log — with highly granular topic metadata at every single link in the chain.
+- **Same topic:** the `MessageNode` is appended to the current `TopicNode` (chronological chaining within the branch).
+- **New topic:** a new `TopicNode` is created under an ancestor (or ROOT if no parent is specified), and the `MessageNode` attaches to it.
+
+This gives TRACE a **deep, structured map of the entire conversation history** — not a flat log — with topic metadata at every branch.
 
 **What TRACE adds to ChatIndex**: ChatIndex primarily retrieves context through a single traversal path. While effective for hierarchical exploration, information spread across multiple semantically related branches may require multiple retrieval steps. TRACE augments this with vector-based retrieval across topic summaries, allowing context from multiple branches to be surfaced simultaneously.
 
@@ -205,14 +208,14 @@ Phase 4 — Optional: prune trivial leaf messages
 
 Short, throwaway exchanges ("ok", "thanks", "got it") pollute the tree with noise that wastes tokens and dilutes retrieval quality.
 
-When `prune_trivial_leaves=True` is passed to `reorganize()`, TRACE detects MessageNodes where both the user and assistant messages are under 20 words, and **soft-archives** them — moving them to `tree._archived_nodes` instead of hard-deleting them. They are persisted to disk in case you ever need them, but they are excluded from all future retrieval and prompt synthesis.
+When `prune_trivial_leaves=True` is passed to `reorganize()`, TRACE detects MessageNodes where both the user and assistant messages are under `max_words_per_message` words (default 20), and **soft-archives** them — moving them to `tree._archived_nodes` instead of hard-deleting them. Their vector rows are also deleted from `conversation_vectors` so they can no longer be surfaced by semantic search. They are persisted to disk in case you ever need them, but they are excluded from all future retrieval and prompt synthesis.
 
 ---
 
 ## 4. Installation
 
 ```bash
-pip install trace-memory==1.0.7
+pip install trace-memory==1.0.9
 ```
 
 ---
@@ -303,7 +306,6 @@ from trace_memory import CTree
 
 ```python
 CTree(
-    max_children:   int = 5,
     api_key:        str = None,        # optional: falls back to OPENAI_API_KEY env var or "lm-studio"
     base_url:       str = None,        # optional: route to custom endpoints (e.g. vLLM, Ollama, LM Studio)
     model:          str = "gpt-4o-mini",
@@ -345,7 +347,7 @@ tree.add([
 
 ---
 
-##### `tree.reorganize(embed_fn=None, similarity_threshold=0.55, prune_trivial_leaves=False) -> dict`
+##### `tree.reorganize(embed_fn=None, similarity_threshold=0.55, prune_trivial_leaves=False, max_words_per_message=20) -> dict`
 
 Run one self-healing reorganization pass.
 
@@ -354,6 +356,7 @@ stats = tree.reorganize(
     embed_fn              = embed,   # optional: overrides tree.embed_fn
     similarity_threshold  = 0.60,   # raise for more conservative merges
     prune_trivial_leaves  = True,    # archive short throwaway messages
+    max_words_per_message = 20,      # exchanges under this many words are candidates
 )
 print(stats)
 # {'merged': 3, 'pruned': 7, 'skipped': 12, 'duration_secs': 4.2}
@@ -514,10 +517,6 @@ hits = vdb.search_topic_summaries(
 # Returns: [{"node_id": "...", "topic_name": "...", "summary": "...", "similarity": 0.82}, ...]
 ```
 
-##### `vdb.delete_topic_summary(node_id: str)`
-
-Remove a topic embedding by node ID. Called automatically during `reorganize()` when a node is moved.
-
 ---
 
 ### 6.3 `PromptSynthesizer`
@@ -585,6 +584,7 @@ tree = CTree(
 import os
 os.environ["OPENAI_BASE_URL"] = "http://127.0.0.1:1234/v1"
 os.environ["OPENAI_API_KEY"]  = "lm-studio"
+os.environ["USE_DEFAULT_EMBEDDER"] = "true"
 ```
 
 Or use a `.env` file in your project root:
@@ -592,6 +592,7 @@ Or use a `.env` file in your project root:
 ```
 OPENAI_BASE_URL=http://127.0.0.1:1234/v1
 OPENAI_API_KEY=lm-studio
+USE_DEFAULT_EMBEDDER=true
 ```
 
 ---
@@ -658,9 +659,12 @@ TRACE was validated against five adversarial test scenarios:
 |---|---|---|
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | LLM API endpoint (standard PyPI usage) |
 | `OPENAI_API_KEY` | `None` | Your LLM API key |
+| `USE_DEFAULT_EMBEDDER` | `false` | When `true`, fall back to the local BAAI/bge-base-en-v1.5 embedder if no `embed_fn` is provided or the embedding API fails. Do **not** mix embedding models in one database — use one model consistently per session. |
 
 Set these in a `.env` file or directly in your shell.  
-TRACE loads `.env` automatically if `python-dotenv` is installed.
+The `trace_memory` package reads them via `os.getenv` (see `CTree.__init__`); the
+terminal app (`nexus_terminal/terminal.py`) also loads a project-root `.env`
+file automatically with its own built-in parser, so `python-dotenv` is not required.
 
 ---
 
@@ -669,7 +673,7 @@ TRACE loads `.env` automatically if `python-dotenv` is installed.
 | Package | Version | Required |
 |---|---|---|
 | `openai` | ≥ 1.0.0 | ✅ Yes |
-| `python-dotenv` | ≥ 1.0.0 | ✅ Yes |
+
 | `sentence-transformers` | ≥ 2.2.0 | ✅ Yes (local embed fallback) |
 | `numpy` | ≥ 1.21.0 | ✅ Yes (cosine similarity) |
 | `sqlite3` | built-in | ✅ Yes (no install needed) |
@@ -679,7 +683,10 @@ TRACE loads `.env` automatically if `python-dotenv` is installed.
 
 ## 11. Contributing
 
-Pull requests are welcome. For major changes, please open an issue first.
+⚠️ **This project is still in development.** Things may change between releases.
+
+Pull requests are welcome. For major changes, please open an issue first.  
+If you face any bugs, open an issue — we'd love your help to improve TRACE.
 
 Areas where contributions are especially valuable:
 - Additional embedding model adapters (Sentence Transformers, Cohere, etc.)
