@@ -1,1 +1,1 @@
-duckduckgo-search>=5.0
+ddgs>=5.0

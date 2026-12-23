@@ -323,7 +323,15 @@ class CTree:
             for i, msg in enumerate(messages):
                 role = msg.get("role", "")
                 text = msg.get("content", "")
-                if not text or not isinstance(text, str):
+                if text is None:
+                    import sys
+                    print(
+                        f"[TRACE] ⚠ Message at index {start_idx + i} has None content "
+                        f"(role={role}); skipping embedding.",
+                        file=sys.stderr,
+                    )
+                    continue
+                if not isinstance(text, str) or not text.strip():
                     continue
                 
                 try:
@@ -338,8 +346,12 @@ class CTree:
                         thread_path=thread_path
                     )
                     self.vdb.add_conversation_message(c_vec)
-                except Exception:
-                    pass
+                except Exception as e:
+                    import sys
+                    print(
+                        f"[TRACE] ⚠ Embedding failed for message index {start_idx + i}: {e}",
+                        file=sys.stderr,
+                    )
 
         # Always keep the active node indexed in the VDB so surgical retrieval
         # can surface the current topic even before it is frozen & summarised.
@@ -407,10 +419,15 @@ class CTree:
             user_msg, assistant_msg, candidate_nodes, system_msg
         )
         topic_name = classification.get("new_topic_name", "")
-        if classification["belongs_to_current"]:
-            return self._create_new_topic_for_message(
-                user_msg, assistant_msg, candidate_nodes[-1], topic_name, system_msg
+        belongs_to_current = classification.get("belongs_to_current", True)
+        if isinstance(belongs_to_current, str):
+            belongs_to_current = belongs_to_current.strip().lower() not in (
+                "false", "0", "no", "none", ""
             )
+        if belongs_to_current:
+            # Same topic: append the exchange to the current topic node.
+            # Do NOT create a new child TopicNode — that was the depth-overflow bug.
+            return candidate_nodes[-1]
         parent_index = classification.get("new_topic_parent_index", len(candidate_nodes) - 1)
         if not isinstance(parent_index, int):
             # "N/A", None, or any non-int value means "no parent preference" → root.
@@ -441,6 +458,9 @@ class CTree:
         # before it is frozen (only frozen nodes get lazy summaries).
         if parent is not self.root:
             self._summarize_and_index(parent)
+        # Also index the new topic itself so it is searchable by content,
+        # not just by its topic name.
+        self._summarize_and_index(new_topic)
         return new_topic
 
     def _summarize_and_index(self, node):
@@ -603,8 +623,19 @@ class CTree:
             data["conversation"] = self.conversation
         if self._archived_nodes:
             data["archived"] = [n.to_dict() for n in self._archived_nodes]
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        import tempfile, os
+        dirpath = os.path.dirname(os.path.abspath(filepath))
+        fd, tmp_path = tempfile.mkstemp(dir=dirpath or ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, filepath)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, filepath: str, api_key: str = None, base_url: str = None, model: str = None, embed_fn: Optional[Callable[[str], List[float]]] = None) -> "CTree":
@@ -763,8 +794,37 @@ class CTree:
         live_ancestors = set(self.get_ancestors(self.current_node, include_self=True))
         candidates   = [n for n in all_topics if n not in live_ancestors and self._is_frozen_node(n)]
 
+        # Phase 4 — optional leaf pruning (runs even with <2 frozen topics)
+        if prune_trivial_leaves:
+            for node in self._build_flat_topic_list():
+                if node not in live_ancestors and self._is_frozen_node(node):
+                    msg_children   = [c for c in node.children if isinstance(c, MessageNode)]
+                    topic_children = [c for c in node.children if isinstance(c, TopicNode)]
+                    if topic_children:
+                        continue
+                    parent = node.parent
+                    if parent is None or not (parent.summary and parent.summary.strip()):
+                        continue
+                    for mc in msg_children:
+                        u_words = len((mc.user_message.get("content", "") or "").split())
+                        a_words = len((mc.assistant_message.get("content", "") or "").split())
+                        if u_words < max_words_per_message and a_words < max_words_per_message:
+                            self._archived_nodes.append(mc)
+                            node.children.remove(mc)
+                            # Drop the exchange's vectors so a pruned message
+                            # can no longer be surfaced by semantic search.
+                            if self.vdb is not None:
+                                try:
+                                    count = 3 if mc.system_message else 2
+                                    self.vdb.delete_conversation_messages(
+                                        mc.message_index, count
+                                    )
+                                except Exception:
+                                    pass
+                            pruned += 1
+
         if len(candidates) < 2:
-            return {"merged": 0, "pruned": 0, "skipped": 0, "duration_secs": time.time() - t0}
+            return {"merged": 0, "pruned": pruned, "skipped": 0, "duration_secs": time.time() - t0}
 
         # Phase 2 — embed candidates
         self._generate_summaries_for_frozen_nodes()
@@ -821,41 +881,17 @@ class CTree:
                 skipped += 1
                 continue
             decision = self._llm_check_relatedness(older, newer)
-            if not decision.get("related", False):
+            related = decision.get("related", False)
+            if isinstance(related, str):
+                related = related.strip().lower() not in (
+                    "false", "0", "no", "none", ""
+                )
+            if not related:
                 skipped += 1
                 continue
             self._merge_node_into(source=newer, target=older)
             already_moved.add(newer.node_id)
             merged += 1
-
-        # Phase 4 — optional leaf pruning
-        if prune_trivial_leaves:
-            for node in self._build_flat_topic_list():
-                if node not in live_ancestors and self._is_frozen_node(node):
-                    msg_children   = [c for c in node.children if isinstance(c, MessageNode)]
-                    topic_children = [c for c in node.children if isinstance(c, TopicNode)]
-                    if topic_children:
-                        continue
-                    parent = node.parent
-                    if parent is None or not (parent.summary and parent.summary.strip()):
-                        continue
-                    for mc in msg_children:
-                        u_words = len((mc.user_message.get("content", "") or "").split())
-                        a_words = len((mc.assistant_message.get("content", "") or "").split())
-                        if u_words < max_words_per_message and a_words < max_words_per_message:
-                            self._archived_nodes.append(mc)
-                            node.children.remove(mc)
-                            # Drop the exchange's vectors so a pruned message
-                            # can no longer be surfaced by semantic search.
-                            if self.vdb is not None:
-                                try:
-                                    count = 3 if mc.system_message else 2
-                                    self.vdb.delete_conversation_messages(
-                                        mc.message_index, count
-                                    )
-                                except Exception:
-                                    pass
-                            pruned += 1
 
         return {
             "merged":        merged,

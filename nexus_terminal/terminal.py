@@ -321,7 +321,9 @@ def route_search_decision(user_input: str) -> dict:
         if not decision:
             decision = {}
         search = bool(decision.get('search', False))
-        query  = str(decision.get('query', '')).strip() or user_input
+        query_raw = decision.get('query', '')
+        query = str(query_raw).strip() if query_raw is not None else ''
+        query = query or user_input
         if search and not query:
             query = f'{user_input.strip()} {datetime.now().year}'
         return {'search': search, 'query': query}
@@ -731,7 +733,7 @@ def main():
             ts = int(time.time())
             temp_filename = f'temp_session_{ts}.json'
             temp_filepath = os.path.join(SAVED_CHATS_DIR, temp_filename)
-            tree = CTree(max_children=5, api_key=LM_STUDIO_API_KEY, base_url=LM_STUDIO_URL, model=TEXT_MODEL, auto_save_path=temp_filepath, embed_fn=get_embedding)
+            tree = CTree(api_key=LM_STUDIO_API_KEY, base_url=LM_STUDIO_URL, model=TEXT_MODEL, auto_save_path=temp_filepath, embed_fn=get_embedding)
             db_path = temp_filepath.replace('.json', '_vectors.db')
             tree.vdb = VectorDatabase(db_path)
             tree.synthesizer = PromptSynthesizer(tree, tree.vdb)

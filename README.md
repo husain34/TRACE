@@ -657,7 +657,7 @@ TRACE was validated against five adversarial test scenarios:
 
 | Variable | Default | Description |
 |---|---|---|
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | LLM API endpoint (standard PyPI usage) |
+| `OPENAI_BASE_URL` | `http://127.0.0.1:1234/v1` | LLM API endpoint (defaults to LM Studio) |
 | `OPENAI_API_KEY` | `None` | Your LLM API key |
 | `USE_DEFAULT_EMBEDDER` | `false` | When `true`, fall back to the local BAAI/bge-base-en-v1.5 embedder if no `embed_fn` is provided or the embedding API fails. Do **not** mix embedding models in one database — use one model consistently per session. |
 

@@ -77,18 +77,18 @@ class PromptSynthesizer:
         if not all_ancestor_sets:
             return self._get_active_narrative_context(self.tree.current_node)
 
-        # Deduplicate shared ancestors across ALL qualifying paths
+        # Now rank paths by similarity and take the top-3
+        all_ancestor_sets_ranked = sorted(all_ancestor_sets, key=lambda x: x[0], reverse=True)[:top_k_docs]
+
+        # Deduplicate shared ancestors across top-k qualifying paths only
         seen_ids             = set()
         unique_nodes_ordered = []
-        for similarity, ancestors in all_ancestor_sets:
+        for similarity, ancestors in all_ancestor_sets_ranked:
             for node in ancestors:
                 nid = getattr(node, "node_id", id(node))
                 if nid not in seen_ids:
                     seen_ids.add(nid)
                     unique_nodes_ordered.append((node, similarity))
-
-        # Now rank paths by similarity and take the top-3
-        all_ancestor_sets_ranked = sorted(all_ancestor_sets, key=lambda x: x[0], reverse=True)[:top_k_docs]
 
         blocks = ["── SURGICAL MEMORY CONTEXT (top matched topics + ancestry) ──"]
         for i, (similarity, ancestors) in enumerate(all_ancestor_sets_ranked, 1):
@@ -118,11 +118,13 @@ class PromptSynthesizer:
         narrative_block  = self._get_surgical_context(query_vector, top_k_docs)
 
         # 2. Cross-thread conversation recall
-        history_matches = self.vdb.search_conversation(
-            query_vector   = query_vector,
-            top_k          = top_k_history,
-            min_similarity = min_history_similarity,
-        )
+        history_matches = []
+        if self.vdb is not None:
+            history_matches = self.vdb.search_conversation(
+                query_vector   = query_vector,
+                top_k          = top_k_history,
+                min_similarity = min_history_similarity,
+            )
         recall_block = ""
         valid_recalls = [h for h in history_matches if h.text.strip() != user_query.strip()]
         if valid_recalls:
