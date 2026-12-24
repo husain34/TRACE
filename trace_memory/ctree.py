@@ -171,7 +171,12 @@ class CTree:
         self.auto_save_path: Optional[str]  = auto_save_path
         self._archived_nodes: List[MessageNode] = []
         self.vdb            = None   # inject: VectorDatabase instance
-        self.embed_fn       = embed_fn or _default_embed_fn   # inject: callable(text) -> List[float]
+        if embed_fn is not None:
+            self.embed_fn = embed_fn
+        elif os.getenv("USE_DEFAULT_EMBEDDER", "").lower() == "true":
+            self.embed_fn = _default_embed_fn
+        else:
+            self.embed_fn = None   # inject: callable(text) -> List[float] or None
         self.base_url       = base_url
 
         # API key resolution
